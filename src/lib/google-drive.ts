@@ -1,5 +1,7 @@
 const tokenUrl = "https://oauth2.googleapis.com/token";
 const uploadUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink";
+const filesUrl = "https://www.googleapis.com/drive/v3/files";
+const folderMimeType = "application/vnd.google-apps.folder";
 
 function getGoogleDriveConfig() {
   const clientId = process.env.GOOGLE_CLIENT_ID;
@@ -16,7 +18,11 @@ function getGoogleDriveConfig() {
   return { clientId, clientSecret, refreshToken, folderId };
 }
 
-async function getAccessToken() {
+export function getBackupFolderId() {
+  return getGoogleDriveConfig().folderId;
+}
+
+export async function getAccessToken() {
   const { clientId, clientSecret, refreshToken } = getGoogleDriveConfig();
   const response = await fetch(tokenUrl, {
     method: "POST",
@@ -45,13 +51,17 @@ export async function uploadBufferToDrive({
   buffer,
   filename,
   mimeType,
+  parentId,
+  accessToken: providedToken,
 }: {
   buffer: Buffer;
   filename: string;
   mimeType: string;
+  parentId?: string;
+  accessToken?: string;
 }) {
-  const { folderId } = getGoogleDriveConfig();
-  const accessToken = await getAccessToken();
+  const folderId = parentId ?? getGoogleDriveConfig().folderId;
+  const accessToken = providedToken ?? (await getAccessToken());
   const boundary = `backup-${crypto.randomUUID()}`;
   const metadata = {
     name: filename,
@@ -83,4 +93,51 @@ export async function uploadBufferToDrive({
   }
 
   return (await response.json()) as { id: string; name: string; webViewLink?: string };
+}
+
+async function driveGet<T>(accessToken: string, params: Record<string, string>) {
+  const response = await fetch(`${filesUrl}?${new URLSearchParams(params)}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!response.ok) {
+    throw new Error(`Google Drive request failed: ${response.status} ${await response.text()}`);
+  }
+  return (await response.json()) as T;
+}
+
+// Devuelve el id de la subcarpeta `name` dentro de `parentId`, creandola si no existe.
+// `name` debe ser un literal del codigo (se interpola en la query de Drive).
+export async function findOrCreateFolder(accessToken: string, name: string, parentId: string) {
+  const found = await driveGet<{ files: { id: string }[] }>(accessToken, {
+    q: `name = '${name}' and '${parentId}' in parents and mimeType = '${folderMimeType}' and trashed = false`,
+    fields: "files(id)",
+    pageSize: "1",
+  });
+  if (found.files[0]) return found.files[0].id;
+
+  const response = await fetch(`${filesUrl}?fields=id`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name, parents: [parentId], mimeType: folderMimeType }),
+  });
+  if (!response.ok) {
+    throw new Error(`Google Drive folder create failed: ${response.status} ${await response.text()}`);
+  }
+  return ((await response.json()) as { id: string }).id;
+}
+
+export async function listFileNames(accessToken: string, folderId: string) {
+  const names = new Set<string>();
+  let pageToken: string | undefined;
+  do {
+    const page = await driveGet<{ files: { name: string }[]; nextPageToken?: string }>(accessToken, {
+      q: `'${folderId}' in parents and trashed = false`,
+      fields: "nextPageToken,files(name)",
+      pageSize: "1000",
+      ...(pageToken ? { pageToken } : {}),
+    });
+    for (const file of page.files) names.add(file.name);
+    pageToken = page.nextPageToken;
+  } while (pageToken);
+  return names;
 }
